@@ -4,17 +4,20 @@ import { Phone, PhoneOff, Mic, MicOff, Video, VideoOff } from 'lucide-react';
 import { useCallContext } from '@/contexts/CallContext';
 import { cn } from '@/lib/utils';
 import { getAvatarUrl } from '@/lib/avatar';
+import { summarizeTrack, traceEvent } from '@/lib/trace';
 
 function VideoBox({
   stream,
   muted = false,
   className,
   mirror = false,
+  label = 'video',
 }: {
   stream: MediaStream | null;
   muted?: boolean;
   className?: string;
   mirror?: boolean;
+  label?: string;
 }) {
   const ref = useRef<HTMLVideoElement>(null);
 
@@ -26,11 +29,70 @@ function VideoBox({
       return;
     }
     el.srcObject = stream;
-    el.play().catch((e) => console.warn('[VideoBox] play error', e));
-    const onAdd = () => el.play().catch(() => {});
+    traceEvent('videobox_attach', {
+      label,
+      muted,
+      tracks: stream.getTracks().map(summarizeTrack),
+    });
+
+    const tryPlay = (reason: string) => {
+      el.play()
+        .then(() => {
+          traceEvent('videobox_play_ok', {
+            label,
+            reason,
+            videoWidth: el.videoWidth,
+            videoHeight: el.videoHeight,
+            readyState: el.readyState,
+          });
+        })
+        .catch((e: Error) => {
+          console.warn('[VideoBox] play error', e);
+          traceEvent(
+            'videobox_play_error',
+            {
+              label,
+              reason,
+              errorName: e?.name,
+              errorMessage: e?.message,
+              muted: el.muted,
+            },
+            true,
+          );
+        });
+    };
+
+    tryPlay('mount');
+    const onAdd = () => tryPlay('addtrack');
+    const onLoadedMeta = () =>
+      traceEvent('videobox_loadedmetadata', {
+        label,
+        videoWidth: el.videoWidth,
+        videoHeight: el.videoHeight,
+        readyState: el.readyState,
+      });
+    const onPlaying = () =>
+      traceEvent('videobox_playing', {
+        label,
+        videoWidth: el.videoWidth,
+        videoHeight: el.videoHeight,
+      });
+    const onStalled = () => traceEvent('videobox_stalled', { label, readyState: el.readyState });
+    const onPause = () => traceEvent('videobox_pause', { label, readyState: el.readyState });
+
     stream.addEventListener('addtrack', onAdd);
-    return () => stream.removeEventListener('addtrack', onAdd);
-  }, [stream]);
+    el.addEventListener('loadedmetadata', onLoadedMeta);
+    el.addEventListener('playing', onPlaying);
+    el.addEventListener('stalled', onStalled);
+    el.addEventListener('pause', onPause);
+    return () => {
+      stream.removeEventListener('addtrack', onAdd);
+      el.removeEventListener('loadedmetadata', onLoadedMeta);
+      el.removeEventListener('playing', onPlaying);
+      el.removeEventListener('stalled', onStalled);
+      el.removeEventListener('pause', onPause);
+    };
+  }, [stream, label, muted]);
 
   return (
     <video
@@ -90,10 +152,14 @@ export function CallOverlay() {
       setHasRemoteVideo(false);
       return;
     }
-    const check = () =>
-      setHasRemoteVideo(
-        remoteStream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
-      );
+    const check = () => {
+      const has = remoteStream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
+      setHasRemoteVideo(has);
+      traceEvent('overlay_remote_video_check', {
+        hasRemoteVideo: has,
+        tracks: remoteStream.getTracks().map(summarizeTrack),
+      });
+    };
     check();
     remoteStream.addEventListener('addtrack', check);
     remoteStream.addEventListener('removetrack', check);
@@ -126,6 +192,7 @@ export function CallOverlay() {
                     <>
                       <VideoBox
                         stream={remoteStream}
+                        label="remote"
                         className={cn(
                           'w-full h-full object-contain transition-opacity duration-500',
                           hasRemoteVideo ? 'opacity-100' : 'opacity-0 pointer-events-none',
@@ -177,7 +244,7 @@ export function CallOverlay() {
                   className="absolute bottom-28 right-4 w-28 h-40 sm:w-40 sm:h-56 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl z-20 bg-gray-900"
                 >
                   {localStream && hasLocalVideo ? (
-                    <VideoBox stream={localStream} muted mirror className="w-full h-full object-cover" />
+                    <VideoBox stream={localStream} muted mirror label="local" className="w-full h-full object-cover" />
                   ) : (
                     <div className="w-full h-full flex flex-col items-center justify-center bg-gray-800 text-white/30 gap-2">
                       <VideoOff className="w-6 h-6" />

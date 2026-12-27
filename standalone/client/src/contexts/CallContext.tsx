@@ -8,6 +8,13 @@ import React, {
   ReactNode,
 } from 'react';
 import { socket } from '@/lib/socket';
+import {
+  flushTrace,
+  setTraceCallId,
+  summarizeCandidate,
+  summarizeTrack,
+  traceEvent,
+} from '@/lib/trace';
 
 export type CallType = 'video' | 'audio';
 type CallState = 'idle' | 'calling' | 'receiving' | 'active';
@@ -185,6 +192,112 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   const ringtoneRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const connectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const disconnectGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statsIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopStatsPolling = useCallback(() => {
+    if (statsIntervalRef.current) {
+      clearInterval(statsIntervalRef.current);
+      statsIntervalRef.current = null;
+    }
+  }, []);
+
+  const startStatsPolling = useCallback(
+    (pc: RTCPeerConnection) => {
+      stopStatsPolling();
+      const poll = async () => {
+        if (r.current.pc !== pc || (pc.signalingState as RTCSignalingState) === 'closed') {
+          stopStatsPolling();
+          return;
+        }
+        try {
+          const stats = await pc.getStats();
+          let activePair: Record<string, unknown> | null = null;
+          const inbound: Record<string, unknown>[] = [];
+          const outbound: Record<string, unknown>[] = [];
+          const candidates = new Map<string, Record<string, unknown>>();
+
+          stats.forEach((report) => {
+            if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+              candidates.set(report.id, {
+                candidateType: report.candidateType,
+                protocol: report.protocol,
+                networkType: report.networkType,
+              });
+            }
+          });
+
+          stats.forEach((report) => {
+            if (
+              report.type === 'candidate-pair' &&
+              (report.nominated || report.state === 'succeeded')
+            ) {
+              const local = candidates.get(report.localCandidateId) || {};
+              const remote = candidates.get(report.remoteCandidateId) || {};
+              activePair = {
+                state: report.state,
+                nominated: report.nominated,
+                bytesSent: report.bytesSent,
+                bytesReceived: report.bytesReceived,
+                rttMs:
+                  typeof report.currentRoundTripTime === 'number'
+                    ? Math.round(report.currentRoundTripTime * 1000)
+                    : null,
+                local,
+                remote,
+              };
+            } else if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.kind === 'video')) {
+              inbound.push({
+                kind: report.kind,
+                packetsReceived: report.packetsReceived,
+                bytesReceived: report.bytesReceived,
+                packetsLost: report.packetsLost,
+                ...(report.kind === 'video'
+                  ? {
+                      framesDecoded: report.framesDecoded,
+                      framesDropped: report.framesDropped,
+                      frameWidth: report.frameWidth,
+                      frameHeight: report.frameHeight,
+                    }
+                  : {
+                      audioLevel: report.audioLevel,
+                    }),
+              });
+            } else if (report.type === 'outbound-rtp' && (report.kind === 'audio' || report.kind === 'video')) {
+              outbound.push({
+                kind: report.kind,
+                packetsSent: report.packetsSent,
+                bytesSent: report.bytesSent,
+                ...(report.kind === 'video'
+                  ? {
+                      framesEncoded: report.framesEncoded,
+                      frameWidth: report.frameWidth,
+                      frameHeight: report.frameHeight,
+                    }
+                  : {}),
+              });
+            }
+          });
+
+          traceEvent('rtc_stats', {
+            iceState: pc.iceConnectionState,
+            connState: pc.connectionState,
+            sigState: pc.signalingState,
+            activePair,
+            inbound,
+            outbound,
+          });
+        } catch (e) {
+          traceEvent('rtc_stats_error', { error: String(e) });
+        }
+      };
+
+      statsIntervalRef.current = setInterval(() => {
+        void poll();
+      }, 2000);
+      void poll();
+    },
+    [stopStatsPolling],
+  );
 
   const stopRingtone = useCallback(() => {
     if (ringtoneRef.current) {
@@ -224,13 +337,14 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
 
   // ── Cleanup helpers ────────────────────────────────────────────────────
   const closePeerConnection = useCallback(() => {
+    stopStatsPolling();
     if (r.current.pc) {
       r.current.pc.close();
       r.current.pc = null;
     }
     r.current.remoteDescSet = false;
     r.current.iceCandidateQueue = [];
-  }, []);
+  }, [stopStatsPolling]);
 
   const stopLocalTracks = useCallback(() => {
     r.current.localStream?.getTracks().forEach((t) => t.stop());
@@ -257,6 +371,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   }, [clearDisconnectGrace]);
 
   const reset = useCallback(() => {
+    traceEvent('call_reset', { prevState: r.current.callState }, true);
     clearConnectionTimeout();
     stopRingtone();
     closePeerConnection();
@@ -268,6 +383,8 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     r.current.makingOffer = false;
     r.current.isRestartingIce = false;
     r.current.iceRestartCount = 0;
+    setTraceCallId(undefined);
+    flushTrace(false);
     setRemoteUser(null);
     syncCallState('idle');
     syncCallType('video');
@@ -316,9 +433,21 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
           expiresAt: Date.now() + ttlMs,
         };
         console.log(`[WebRTC] Loaded ICE config (provider=${provider}, refreshIn=${Math.round(ttlMs / 1000)}s).`);
+        traceEvent('ice_config_loaded', {
+          provider,
+          serverCount: Array.isArray(config.iceServers) ? config.iceServers.length : 0,
+          hasTurn: Array.isArray(config.iceServers)
+            ? config.iceServers.some((s) => {
+                const u = Array.isArray(s.urls) ? s.urls : [s.urls];
+                return u.some((url) => typeof url === 'string' && /^turns?:/i.test(url));
+              })
+            : false,
+          diagnostic: data.diagnostic ?? null,
+        }, true);
         return config;
       } catch (e) {
         console.error('[WebRTC] Failed to load ICE servers from backend, using fallback:', e);
+        traceEvent('ice_config_failed', { error: String(e) }, true);
         return r.current.iceConfigCache?.config || ICE_SERVERS;
       } finally {
         clearTimeout(timeoutId);
@@ -441,6 +570,12 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     r.current.isRestartingIce = false;
     r.current.makingOffer = false;
 
+    traceEvent('pc_created', {
+      provider: r.current.iceConfigCache?.provider || 'static-fallback',
+      isPolite: r.current.isPolite,
+      savedQueueLen: savedQueue.length,
+    }, true);
+
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         const c = event.candidate;
@@ -448,6 +583,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         if (c.type === 'relay') {
           console.log('[ICE] TURN relay candidate discovered! Cross-network traversal available.');
         }
+        traceEvent('ice_local_candidate', summarizeCandidate(c));
         if (r.current.remoteSocketId) {
           socket.emit('ice-candidate', {
             to: r.current.remoteSocketId,
@@ -456,12 +592,31 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         }
       } else {
         console.log('[ICE] Candidate gathering complete.');
+        traceEvent('ice_gathering_complete');
       }
+    };
+
+    pc.onicecandidateerror = (event) => {
+      const e = event as RTCPeerConnectionIceErrorEvent;
+      traceEvent('ice_candidate_error', {
+        errorCode: e.errorCode,
+        errorText: e.errorText,
+        url: e.url,
+      });
+    };
+
+    pc.onicegatheringstatechange = () => {
+      traceEvent('ice_gathering_state', { state: pc.iceGatheringState });
+    };
+
+    pc.onsignalingstatechange = () => {
+      traceEvent('signaling_state', { state: pc.signalingState });
     };
 
     pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
       console.log('[ICE]', state);
+      traceEvent('ice_connection_state', { state }, state === 'failed' || state === 'connected');
       if (state === 'connected' || state === 'completed') {
         clearConnectionTimeout();
         r.current.iceRestartCount = 0;
@@ -487,6 +642,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     pc.onconnectionstatechange = () => {
       const state = pc.connectionState;
       console.log('[Peer]', state);
+      traceEvent('peer_connection_state', { state }, state === 'failed' || state === 'connected' || state === 'closed');
       if (state === 'connected') {
         clearConnectionTimeout();
         r.current.iceRestartCount = 0;
@@ -507,16 +663,27 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     const inbound = new MediaStream();
     pc.ontrack = (event) => {
       console.log('[ontrack]', event.track.kind, 'streams:', event.streams.length);
+      let nextStream: MediaStream;
       if (event.streams[0]) {
-        setRemoteStream(new MediaStream(event.streams[0].getTracks()));
+        nextStream = new MediaStream(event.streams[0].getTracks());
       } else {
         inbound.addTrack(event.track);
-        setRemoteStream(new MediaStream(inbound.getTracks()));
+        nextStream = new MediaStream(inbound.getTracks());
       }
+      traceEvent('pc_ontrack', {
+        track: summarizeTrack(event.track),
+        streamsCount: event.streams.length,
+        remoteTracks: nextStream.getTracks().map(summarizeTrack),
+      }, true);
+      event.track.onmute = () => traceEvent('remote_track_muted', { kind: event.track.kind });
+      event.track.onunmute = () => traceEvent('remote_track_unmuted', { kind: event.track.kind });
+      event.track.onended = () => traceEvent('remote_track_ended', { kind: event.track.kind });
+      setRemoteStream(nextStream);
     };
 
+    startStatsPolling(pc);
     return pc;
-  }, [attemptIceRestart, closePeerConnection, clearConnectionTimeout, clearDisconnectGrace, reset]);
+  }, [attemptIceRestart, closePeerConnection, clearConnectionTimeout, clearDisconnectGrace, reset, startStatsPolling]);
 
   // ── Media acquisition ──────────────────────────────────────────────────
   const getMedia = useCallback(
@@ -524,6 +691,11 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       console.log('[getMedia] Starting media acquisition, requested type:', type);
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         console.error('[getMedia] mediaDevices.getUserMedia is NOT supported in this context!');
+        traceEvent('media_unsupported', {
+          isSecureContext: window.isSecureContext,
+          protocol: window.location.protocol,
+          hasMediaDevices: Boolean(navigator.mediaDevices),
+        }, true);
         return null;
       }
       if (type === 'audio') {
@@ -536,11 +708,20 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
             console.log('[getMedia] Attempting audio constraint:', c);
             const stream = await navigator.mediaDevices.getUserMedia(c);
             console.log('[getMedia] Audio acquisition succeeded!');
+            traceEvent('media_acquired', {
+              requested: 'audio',
+              tracks: stream.getTracks().map(summarizeTrack),
+            }, true);
             r.current.localStream = stream;
             setLocalStream(stream);
             return stream;
           } catch (e) {
             console.warn('[Media] audio attempt failed', c, e);
+            traceEvent('media_attempt_failed', {
+              requested: 'audio',
+              errorName: (e as Error)?.name,
+              errorMessage: (e as Error)?.message,
+            });
           }
         }
       } else {
@@ -556,15 +737,27 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
             console.log('[getMedia] Attempting video/audio constraint:', c);
             const stream = await navigator.mediaDevices.getUserMedia(c);
             console.log('[getMedia] Video/audio acquisition succeeded! Has video tracks:', stream.getVideoTracks().length > 0);
+            traceEvent('media_acquired', {
+              requested: 'video',
+              fallbackAudioOnly: !c.video,
+              tracks: stream.getTracks().map(summarizeTrack),
+            }, true);
             r.current.localStream = stream;
             setLocalStream(stream);
             return stream;
           } catch (e) {
             console.warn('[Media] video attempt failed', c, e);
+            traceEvent('media_attempt_failed', {
+              requested: 'video',
+              hadVideoConstraint: Boolean(c.video),
+              errorName: (e as Error)?.name,
+              errorMessage: (e as Error)?.message,
+            });
           }
         }
       }
       console.error('[Media] Could not get any media stream');
+      traceEvent('media_failed_all', { requested: type }, true);
       return null;
     },
     [],
@@ -632,6 +825,8 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       r.current.remoteUsername = fromUsername;
       r.current.pendingOffer = offer;
       r.current.isPolite = true;
+      setTraceCallId(`${fromUsername}-${Date.now()}`);
+      traceEvent('incoming_call', { fromSocket: from, fromUsername, callType: incomingType }, true);
       syncCallType(incomingType ?? 'video');
       setRemoteUser({ socketId: from, username: fromUsername });
       console.log('[onIncomingCall] transitioning state to receiving...');
@@ -758,12 +953,18 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       const pc = r.current.pc;
       if (!pc || !r.current.remoteDescSet) {
         r.current.iceCandidateQueue.push(candidate);
+        traceEvent('ice_remote_candidate_queued', {
+          ...summarizeCandidate(candidate),
+          queueLen: r.current.iceCandidateQueue.length,
+        });
         return;
       }
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        traceEvent('ice_remote_candidate_added', summarizeCandidate(candidate));
       } catch (e) {
         console.warn('[ICE] addIceCandidate error', e);
+        traceEvent('ice_remote_candidate_error', { error: String(e) });
       }
     };
 
@@ -811,6 +1012,8 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       r.current.remoteSocketId = user.socketId;
       r.current.remoteUsername = user.username;
       r.current.isPolite = false;
+      setTraceCallId(`${user.username}-${Date.now()}`);
+      traceEvent('initiate_call', { toSocket: user.socketId, toUser: user.username, callType: type }, true);
       syncCallType(type);
       setRemoteUser(user);
       syncCallState('calling');
