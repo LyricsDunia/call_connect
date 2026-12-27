@@ -105,6 +105,82 @@ function VideoBox({
   );
 }
 
+function AudioBox({ stream }: { stream: MediaStream | null }) {
+  const ref = useRef<HTMLAudioElement>(null);
+  const [blocked, setBlocked] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (!stream) {
+      el.srcObject = null;
+      setBlocked(false);
+      return;
+    }
+    el.srcObject = stream;
+    traceEvent('audiobox_attach', {
+      tracks: stream.getTracks().map(summarizeTrack),
+    });
+
+    const tryPlay = (reason: string) => {
+      el.play()
+        .then(() => {
+          setBlocked(false);
+          traceEvent('audiobox_play_ok', { reason, readyState: el.readyState });
+        })
+        .catch((e: Error) => {
+          console.warn('[AudioBox] play error', e);
+          if (e?.name === 'NotAllowedError') {
+            setBlocked(true);
+          }
+          traceEvent(
+            'audiobox_play_error',
+            { reason, errorName: e?.name, errorMessage: e?.message },
+            true,
+          );
+        });
+    };
+
+    tryPlay('mount');
+    const onAdd = () => tryPlay('addtrack');
+    stream.addEventListener('addtrack', onAdd);
+    return () => {
+      stream.removeEventListener('addtrack', onAdd);
+    };
+  }, [stream]);
+
+  const handleEnableAudio = () => {
+    const el = ref.current;
+    if (!el) return;
+    el.play()
+      .then(() => {
+        setBlocked(false);
+        traceEvent('audiobox_play_ok', { reason: 'user_tap', readyState: el.readyState });
+      })
+      .catch((e: Error) => {
+        traceEvent(
+          'audiobox_play_error',
+          { reason: 'user_tap', errorName: e?.name, errorMessage: e?.message },
+          true,
+        );
+      });
+  };
+
+  return (
+    <>
+      <audio ref={ref} autoPlay playsInline className="hidden" />
+      {blocked && (
+        <button
+          onClick={handleEnableAudio}
+          className="fixed top-6 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-full bg-yellow-500 text-black text-sm font-medium shadow-lg hover:bg-yellow-400 transition-colors"
+        >
+          Tap to enable audio
+        </button>
+      )}
+    </>
+  );
+}
+
 function AudioBars({ active }: { active: boolean }) {
   return (
     <div className="flex items-end gap-[3px] h-6">
@@ -137,6 +213,7 @@ export function CallOverlay() {
     remoteUser,
     localStream,
     remoteStream,
+    isPeerConnected,
     isMicMuted,
     isCameraOff,
     acceptCall,
@@ -231,8 +308,18 @@ export function CallOverlay() {
 
                 <div className="absolute top-0 inset-x-0 p-6 bg-gradient-to-b from-black/70 to-transparent z-10 flex justify-between items-center">
                   <div className="flex items-center gap-3">
-                    <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse shadow-[0_0_8px_rgba(34,197,94,0.8)]" />
+                    <div
+                      className={cn(
+                        'w-3 h-3 rounded-full animate-pulse',
+                        isPeerConnected
+                          ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.8)]'
+                          : 'bg-yellow-400 shadow-[0_0_8px_rgba(250,204,21,0.8)]',
+                      )}
+                    />
                     <span className="text-xl font-semibold text-white">{remoteUser?.username}</span>
+                    {!isPeerConnected && (
+                      <span className="text-xs text-white/60">Connecting…</span>
+                    )}
                   </div>
                   <CallTypeBadge type={callType} />
                 </div>
@@ -287,6 +374,7 @@ export function CallOverlay() {
 
             {callType === 'audio' && (
               <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-gray-950 to-gray-900">
+                <AudioBox stream={remoteStream} />
                 <motion.div
                   animate={{ scale: [1, 1.15, 1], opacity: [0.2, 0.35, 0.2] }}
                   transition={{ repeat: Infinity, duration: 3, ease: 'easeInOut' }}
@@ -305,14 +393,21 @@ export function CallOverlay() {
                       className="relative w-36 h-36 rounded-full border-4 border-white/20 object-cover shadow-2xl z-10"
                     />
                     <div className="absolute -bottom-4 left-1/2 -translate-x-1/2">
-                      <AudioBars active={!isMicMuted && !!remoteStream} />
+                      <AudioBars active={isPeerConnected && !isMicMuted && !!remoteStream} />
                     </div>
                   </div>
                   <div className="text-center mt-4">
                     <p className="text-3xl font-bold text-white">{remoteUser?.username}</p>
                     <div className="flex items-center justify-center gap-2 mt-2">
-                      <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                      <span className="text-white/50 text-sm">Voice call connected</span>
+                      <div
+                        className={cn(
+                          'w-2 h-2 rounded-full animate-pulse',
+                          isPeerConnected ? 'bg-green-500' : 'bg-yellow-400',
+                        )}
+                      />
+                      <span className="text-white/50 text-sm">
+                        {isPeerConnected ? 'Voice call connected' : 'Connecting…'}
+                      </span>
                     </div>
                   </div>
                   <CallTypeBadge type="audio" />
