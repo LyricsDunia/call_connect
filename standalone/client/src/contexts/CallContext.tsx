@@ -33,6 +33,7 @@ interface CallContextType {
   remoteUser: RemoteUser | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  isPeerConnected: boolean;
   isMicMuted: boolean;
   isCameraOff: boolean;
   initiateCall: (user: RemoteUser, type: CallType) => void;
@@ -63,7 +64,6 @@ const getIceServers = (): RTCConfiguration => {
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun2.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.services.mozilla.com' },
     ],
     iceCandidatePoolSize: 10,
     bundlePolicy: 'max-bundle',
@@ -151,6 +151,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   const [remoteUser, setRemoteUser] = useState<RemoteUser | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [isPeerConnected, setIsPeerConnected] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
 
@@ -371,6 +372,9 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   }, [clearDisconnectGrace]);
 
   const reset = useCallback(() => {
+    if (r.current.callState === 'idle' && !r.current.pc && !r.current.remoteSocketId) {
+      return;
+    }
     traceEvent('call_reset', { prevState: r.current.callState }, true);
     clearConnectionTimeout();
     stopRingtone();
@@ -385,6 +389,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     r.current.iceRestartCount = 0;
     setTraceCallId(undefined);
     flushTrace(false);
+    setIsPeerConnected(false);
     setRemoteUser(null);
     syncCallState('idle');
     syncCallType('video');
@@ -621,7 +626,9 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         clearConnectionTimeout();
         r.current.iceRestartCount = 0;
         r.current.isRestartingIce = false;
+        setIsPeerConnected(true);
       } else if (state === 'disconnected') {
+        setIsPeerConnected(false);
         if (!disconnectGraceTimerRef.current) {
           disconnectGraceTimerRef.current = setTimeout(() => {
             disconnectGraceTimerRef.current = null;
@@ -634,8 +641,11 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
           }, DISCONNECT_GRACE_MS);
         }
       } else if (state === 'failed') {
+        setIsPeerConnected(false);
         clearDisconnectGrace();
         void attemptIceRestart();
+      } else if (state === 'closed') {
+        setIsPeerConnected(false);
       }
     };
 
@@ -647,11 +657,16 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         clearConnectionTimeout();
         r.current.iceRestartCount = 0;
         r.current.isRestartingIce = false;
+        setIsPeerConnected(true);
       } else if (state === 'failed') {
+        setIsPeerConnected(false);
         console.warn('[Peer] Connection failed — attempting ICE restart recovery.');
         clearDisconnectGrace();
         void attemptIceRestart();
+      } else if (state === 'disconnected') {
+        setIsPeerConnected(false);
       } else if (state === 'closed') {
+        setIsPeerConnected(false);
         console.warn('[Peer] Connection closed. Resetting call state.');
         clearConnectionTimeout();
         reset();
@@ -1162,6 +1177,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         remoteUser,
         localStream,
         remoteStream,
+        isPeerConnected,
         isMicMuted,
         isCameraOff,
         initiateCall,
