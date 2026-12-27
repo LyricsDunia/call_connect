@@ -55,17 +55,8 @@ const getIceServers = (): RTCConfiguration => {
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun3.l.google.com:19302' },
-      { urls: 'stun:stun4.l.google.com:19302' },
-      {
-        urls: [
-          'turn:openrelay.metered.ca:80',
-          'turn:openrelay.metered.ca:443',
-          'turns:openrelay.metered.ca:443?transport=tcp',
-        ],
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.services.mozilla.com' },
     ],
     iceCandidatePoolSize: 10,
     bundlePolicy: 'max-bundle',
@@ -93,6 +84,40 @@ const VIDEO_CONSTRAINTS: MediaTrackConstraints = {
 };
 
 const STORAGE_KEY = 'calling_app_username';
+const SESSION_TOKEN_KEY = 'calling_app_session_token';
+const ICE_FETCH_TIMEOUT_MS = 4500;
+const CONNECTION_TIMEOUT_MS = 30000;
+const DISCONNECT_GRACE_MS = 4000;
+const MAX_ICE_RESTARTS = 3;
+
+function getSessionToken(): string {
+  let token = sessionStorage.getItem(SESSION_TOKEN_KEY);
+  if (!token) {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      token = crypto.randomUUID();
+    } else {
+      token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
+    }
+    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+  }
+  return token;
+}
+
+function sanitizeRtcConfig(raw: unknown): RTCConfiguration {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const config: RTCConfiguration = {
+    iceServers: Array.isArray(obj.iceServers) ? (obj.iceServers as RTCIceServer[]) : ICE_SERVERS.iceServers,
+    iceCandidatePoolSize:
+      typeof obj.iceCandidatePoolSize === 'number' ? obj.iceCandidatePoolSize : 10,
+  };
+  if (obj.bundlePolicy === 'balanced' || obj.bundlePolicy === 'max-compat' || obj.bundlePolicy === 'max-bundle') {
+    config.bundlePolicy = obj.bundlePolicy;
+  }
+  if (obj.rtcpMuxPolicy === 'require') {
+    config.rtcpMuxPolicy = obj.rtcpMuxPolicy;
+  }
+  return config;
+}
 
 // ── Ringtone via Web Audio API ─────────────────────────────────────────────
 function playBeep(ctx: AudioContext, freq: number, dur: number, vol = 0.15) {
@@ -128,11 +153,21 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     callType: 'video' as CallType,
     pc: null as RTCPeerConnection | null,
     remoteSocketId: null as string | null,
+    remoteUsername: null as string | null,
     localStream: null as MediaStream | null,
     pendingOffer: null as RTCSessionDescriptionInit | null,
     remoteDescSet: false,
     iceCandidateQueue: [] as RTCIceCandidateInit[],
-    iceConfig: null as RTCConfiguration | null,
+    iceConfigCache: null as {
+      config: RTCConfiguration;
+      provider: string;
+      expiresAt: number;
+    } | null,
+    iceConfigPromise: null as Promise<RTCConfiguration> | null,
+    isPolite: false,
+    makingOffer: false,
+    isRestartingIce: false,
+    iceRestartCount: 0,
   });
 
   const syncCallState = useCallback((s: CallState) => {
@@ -149,6 +184,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const ringtoneRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const connectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disconnectGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const stopRingtone = useCallback(() => {
     if (ringtoneRef.current) {
@@ -205,12 +241,20 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     setIsCameraOff(false);
   }, []);
 
+  const clearDisconnectGrace = useCallback(() => {
+    if (disconnectGraceTimerRef.current) {
+      clearTimeout(disconnectGraceTimerRef.current);
+      disconnectGraceTimerRef.current = null;
+    }
+  }, []);
+
   const clearConnectionTimeout = useCallback(() => {
+    clearDisconnectGrace();
     if (connectionTimeoutRef.current) {
       clearTimeout(connectionTimeoutRef.current);
       connectionTimeoutRef.current = null;
     }
-  }, []);
+  }, [clearDisconnectGrace]);
 
   const reset = useCallback(() => {
     clearConnectionTimeout();
@@ -218,7 +262,12 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     closePeerConnection();
     stopLocalTracks();
     r.current.remoteSocketId = null;
+    r.current.remoteUsername = null;
     r.current.pendingOffer = null;
+    r.current.isPolite = false;
+    r.current.makingOffer = false;
+    r.current.isRestartingIce = false;
+    r.current.iceRestartCount = 0;
     setRemoteUser(null);
     syncCallState('idle');
     syncCallType('video');
@@ -231,17 +280,79 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     syncCallType,
   ]);
 
+  const ensureIceConfig = useCallback(async (forceRefresh = false): Promise<RTCConfiguration> => {
+    const cache = r.current.iceConfigCache;
+    if (!forceRefresh && cache && Date.now() < cache.expiresAt) {
+      return cache.config;
+    }
+    if (r.current.iceConfigPromise) {
+      return r.current.iceConfigPromise;
+    }
+
+    const fetchPromise = (async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), ICE_FETCH_TIMEOUT_MS);
+      try {
+        const serverUrl = import.meta.env.VITE_SERVER_URL || window.location.origin;
+        console.log('[WebRTC] Fetching ICE/TURN configuration from backend:', `${serverUrl}/api/ice-servers`);
+        const response = await fetch(`${serverUrl}/api/ice-servers`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const data = (await response.json()) as Record<string, unknown>;
+        const provider = typeof data.provider === 'string' ? data.provider : 'unknown';
+        const config = sanitizeRtcConfig(data);
+        const rawTtl = typeof data.ttlSeconds === 'number' ? data.ttlSeconds : 3000;
+        const ttlMs =
+          provider === 'stun-only'
+            ? 60_000
+            : Math.min(Math.max(rawTtl - 60, 30), 3600) * 1000;
+        r.current.iceConfigCache = {
+          config,
+          provider,
+          expiresAt: Date.now() + ttlMs,
+        };
+        console.log(`[WebRTC] Loaded ICE config (provider=${provider}, refreshIn=${Math.round(ttlMs / 1000)}s).`);
+        return config;
+      } catch (e) {
+        console.error('[WebRTC] Failed to load ICE servers from backend, using fallback:', e);
+        return r.current.iceConfigCache?.config || ICE_SERVERS;
+      } finally {
+        clearTimeout(timeoutId);
+        r.current.iceConfigPromise = null;
+      }
+    })();
+
+    r.current.iceConfigPromise = fetchPromise;
+    return fetchPromise;
+  }, []);
+
   const startConnectionTimeout = useCallback(() => {
-    clearConnectionTimeout();
+    if (connectionTimeoutRef.current) {
+      clearTimeout(connectionTimeoutRef.current);
+    }
     connectionTimeoutRef.current = setTimeout(() => {
       const pc = r.current.pc;
-      if (pc && pc.connectionState !== 'connected') {
-        console.warn('[WebRTC] Connection timeout reached (15s). Resetting call.');
-        alert('Could not establish call connection. Please try again.');
+      if (
+        pc &&
+        pc.connectionState !== 'connected' &&
+        pc.iceConnectionState !== 'connected' &&
+        pc.iceConnectionState !== 'completed'
+      ) {
+        console.warn('[WebRTC] Connection timeout reached (30s). Resetting call.');
+        const provider = r.current.iceConfigCache?.provider;
+        alert(
+          provider === 'stun-only'
+            ? 'Could not establish call connection across networks. No active TURN relay server is configured on the backend.'
+            : 'Could not establish call connection across networks. Please check your connection and TURN server status, then try again.',
+        );
         reset();
       }
-    }, 15000);
-  }, [clearConnectionTimeout, reset]);
+    }, CONNECTION_TIMEOUT_MS);
+  }, [reset]);
 
   // ── ICE candidate queue helper ─────────────────────────────────────────
   const flushQueue = useCallback(async (pc: RTCPeerConnection) => {
@@ -256,39 +367,136 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     }
   }, []);
 
-  const createPC = useCallback((): RTCPeerConnection => {
+  const attemptIceRestart = useCallback(async () => {
+    const pc = r.current.pc;
+    const targetSocketId = r.current.remoteSocketId;
+    if (
+      !pc ||
+      pc.signalingState === 'closed' ||
+      !targetSocketId ||
+      (r.current.callState !== 'active' && r.current.callState !== 'calling') ||
+      r.current.isRestartingIce ||
+      r.current.makingOffer
+    ) {
+      return;
+    }
+
+    if (r.current.iceRestartCount >= MAX_ICE_RESTARTS) {
+      console.warn(`[ICE] Exhausted ${MAX_ICE_RESTARTS} ICE restart attempts. Resetting call.`);
+      alert('Call connection was lost and could not be recovered.');
+      reset();
+      return;
+    }
+
+    r.current.iceRestartCount += 1;
+    r.current.isRestartingIce = true;
+    r.current.makingOffer = true;
+    console.warn(`[ICE] Starting ICE restart attempt ${r.current.iceRestartCount}/${MAX_ICE_RESTARTS}...`);
+    startConnectionTimeout();
+
+    try {
+      const cache = r.current.iceConfigCache;
+      const needsRefresh = !cache || Date.now() >= cache.expiresAt - 60_000;
+      const freshConfig = await ensureIceConfig(needsRefresh);
+      if (r.current.pc !== pc || (pc.signalingState as RTCSignalingState) === 'closed') return;
+      try {
+        pc.setConfiguration(freshConfig);
+      } catch (cfgErr) {
+        console.warn('[ICE] setConfiguration skipped during restart:', cfgErr);
+      }
+
+      if (pc.signalingState !== 'stable') {
+        console.log(`[ICE] Deferring restart — signalingState is ${pc.signalingState}`);
+        return;
+      }
+
+      const offer = await pc.createOffer({ iceRestart: true });
+      if (r.current.pc !== pc || pc.signalingState !== 'stable') return;
+      await pc.setLocalDescription(offer);
+
+      if (r.current.remoteSocketId) {
+        socket.emit('renegotiate-offer', {
+          to: r.current.remoteSocketId,
+          offer: pc.localDescription,
+        });
+      }
+    } catch (e) {
+      console.error('[ICE] Restart error:', e);
+    } finally {
+      r.current.makingOffer = false;
+      r.current.isRestartingIce = false;
+    }
+  }, [ensureIceConfig, reset, startConnectionTimeout]);
+
+  const createPC = useCallback((iceConfig?: RTCConfiguration): RTCPeerConnection => {
     const savedQueue = [...r.current.iceCandidateQueue];
     closePeerConnection();
-    const config = r.current.iceConfig || ICE_SERVERS;
+    const config = iceConfig || r.current.iceConfigCache?.config || ICE_SERVERS;
+    console.log('[WebRTC] Initializing RTCPeerConnection with config:', config);
     const pc = new RTCPeerConnection(config);
     r.current.pc = pc;
     r.current.remoteDescSet = false;
     r.current.iceCandidateQueue = savedQueue;
+    r.current.iceRestartCount = 0;
+    r.current.isRestartingIce = false;
+    r.current.makingOffer = false;
 
     pc.onicecandidate = (event) => {
-      if (event.candidate && r.current.remoteSocketId) {
-        socket.emit('ice-candidate', {
-          to: r.current.remoteSocketId,
-          candidate: event.candidate.toJSON(),
-        });
+      if (event.candidate) {
+        const c = event.candidate;
+        console.log(`[ICE Candidate] type=${c.type} proto=${c.protocol} addr=${c.address}`);
+        if (c.type === 'relay') {
+          console.log('[ICE] TURN relay candidate discovered! Cross-network traversal available.');
+        }
+        if (r.current.remoteSocketId) {
+          socket.emit('ice-candidate', {
+            to: r.current.remoteSocketId,
+            candidate: c.toJSON(),
+          });
+        }
+      } else {
+        console.log('[ICE] Candidate gathering complete.');
       }
     };
 
     pc.oniceconnectionstatechange = () => {
-      console.log('[ICE]', pc.iceConnectionState);
-      if (pc.iceConnectionState === 'failed') {
-        console.warn('[ICE] failed — restarting');
-        pc.restartIce();
+      const state = pc.iceConnectionState;
+      console.log('[ICE]', state);
+      if (state === 'connected' || state === 'completed') {
+        clearConnectionTimeout();
+        r.current.iceRestartCount = 0;
+        r.current.isRestartingIce = false;
+      } else if (state === 'disconnected') {
+        if (!disconnectGraceTimerRef.current) {
+          disconnectGraceTimerRef.current = setTimeout(() => {
+            disconnectGraceTimerRef.current = null;
+            if (
+              r.current.pc === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
+            ) {
+              void attemptIceRestart();
+            }
+          }, DISCONNECT_GRACE_MS);
+        }
+      } else if (state === 'failed') {
+        clearDisconnectGrace();
+        void attemptIceRestart();
       }
     };
 
     pc.onconnectionstatechange = () => {
-      console.log('[Peer]', pc.connectionState);
-      if (pc.connectionState === 'connected') {
+      const state = pc.connectionState;
+      console.log('[Peer]', state);
+      if (state === 'connected') {
         clearConnectionTimeout();
-      }
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        console.warn('[Peer] Connection failed or closed. Resetting call state.');
+        r.current.iceRestartCount = 0;
+        r.current.isRestartingIce = false;
+      } else if (state === 'failed') {
+        console.warn('[Peer] Connection failed — attempting ICE restart recovery.');
+        clearDisconnectGrace();
+        void attemptIceRestart();
+      } else if (state === 'closed') {
+        console.warn('[Peer] Connection closed. Resetting call state.');
         clearConnectionTimeout();
         reset();
       }
@@ -308,7 +516,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     };
 
     return pc;
-  }, [closePeerConnection, clearConnectionTimeout, reset]);
+  }, [attemptIceRestart, closePeerConnection, clearConnectionTimeout, clearDisconnectGrace, reset]);
 
   // ── Media acquisition ──────────────────────────────────────────────────
   const getMedia = useCallback(
@@ -365,7 +573,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   // ── Socket connection ──────────────────────────────────────────────────
   const connectSocket = useCallback((username: string) => {
     if (socket.connected) {
-      socket.emit('join', username);
+      socket.emit('join', username, getSessionToken());
     } else {
       socket.connect();
     }
@@ -382,30 +590,16 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
 
   const leaveSession = useCallback(() => {
     localStorage.removeItem(STORAGE_KEY);
+    sessionStorage.removeItem(SESSION_TOKEN_KEY);
     setCurrentUser(null);
     reset();
     socket.disconnect();
   }, [reset]);
 
-  // Restore session and fetch dynamic ICE configuration on mount
+  // Restore session and warm dynamic ICE configuration cache on mount
   useEffect(() => {
     if (currentUser) connectSocket(currentUser);
-
-    const fetchIceConfig = async () => {
-      try {
-        const serverUrl = import.meta.env.VITE_SERVER_URL || window.location.origin;
-        console.log('[WebRTC] Fetching ICE/TURN configuration from backend:', `${serverUrl}/api/ice-servers`);
-        const response = await fetch(`${serverUrl}/api/ice-servers`);
-        if (response.ok) {
-          const config = await response.json();
-          r.current.iceConfig = config;
-          console.log('[WebRTC] Successfully loaded dynamic ICE servers.');
-        }
-      } catch (e) {
-        console.error('[WebRTC] Failed to load ICE servers from backend', e);
-      }
-    };
-    fetchIceConfig();
+    void ensureIceConfig();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Socket event listeners — registered ONCE ──────────────────────────
@@ -413,7 +607,7 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     const onConnect = () => {
       const username = localStorage.getItem(STORAGE_KEY);
       if (username) {
-        socket.emit('join', username);
+        socket.emit('join', username, getSessionToken());
       }
     };
 
@@ -435,7 +629,9 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
         return;
       }
       r.current.remoteSocketId = from;
+      r.current.remoteUsername = fromUsername;
       r.current.pendingOffer = offer;
+      r.current.isPolite = true;
       syncCallType(incomingType ?? 'video');
       setRemoteUser({ socketId: from, username: fromUsername });
       console.log('[onIncomingCall] transitioning state to receiving...');
@@ -461,6 +657,95 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       } catch (e) {
         console.error('[WS] call-answered error', e);
         reset();
+      }
+    };
+
+    const onRenegotiateOffer = async ({
+      from,
+      offer,
+    }: {
+      from: string;
+      offer: RTCSessionDescriptionInit;
+    }) => {
+      const pc = r.current.pc;
+      if (!pc || pc.signalingState === 'closed') return;
+      if (r.current.callState !== 'active' && r.current.callState !== 'calling') return;
+
+      try {
+        r.current.remoteSocketId = from;
+        const offerCollision = r.current.makingOffer || pc.signalingState !== 'stable';
+        if (offerCollision && !r.current.isPolite) {
+          console.log('[ICE] Ignoring colliding renegotiation offer (impolite peer).');
+          return;
+        }
+        if (offerCollision) {
+          console.log('[ICE] Rolling back local offer to accept renegotiation offer (polite peer).');
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        r.current.remoteDescSet = true;
+        await flushQueue(pc);
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (r.current.remoteSocketId) {
+          socket.emit('renegotiate-answer', {
+            to: r.current.remoteSocketId,
+            answer: pc.localDescription,
+          });
+        }
+        if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+          startConnectionTimeout();
+        }
+      } catch (e) {
+        console.error('[ICE] renegotiate-offer error:', e);
+      }
+    };
+
+    const onRenegotiateAnswer = async ({
+      answer,
+    }: {
+      answer: RTCSessionDescriptionInit;
+    }) => {
+      const pc = r.current.pc;
+      if (!pc || pc.signalingState !== 'have-local-offer') return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        r.current.remoteDescSet = true;
+        await flushQueue(pc);
+      } catch (e) {
+        console.error('[ICE] renegotiate-answer error:', e);
+      }
+    };
+
+    const onPeerReconnected = ({
+      username,
+      newSocketId,
+    }: {
+      username: string;
+      newSocketId: string;
+    }) => {
+      if (
+        r.current.callState === 'idle' ||
+        !r.current.remoteUsername ||
+        r.current.remoteUsername.toLowerCase() !== username.toLowerCase()
+      ) {
+        return;
+      }
+      console.log(`[WS] Peer ${username} reconnected with new socketId: ${newSocketId}`);
+      r.current.remoteSocketId = newSocketId;
+      setRemoteUser((prev) =>
+        prev ? { ...prev, socketId: newSocketId } : { username, socketId: newSocketId },
+      );
+
+      const pc = r.current.pc;
+      if (
+        pc &&
+        (pc.iceConnectionState === 'disconnected' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.connectionState === 'failed')
+      ) {
+        void attemptIceRestart();
       }
     };
 
@@ -491,6 +776,9 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     socket.on('connect', onConnect);
     socket.on('incoming-call', onIncomingCall);
     socket.on('call-answered', onCallAnswered);
+    socket.on('renegotiate-offer', onRenegotiateOffer);
+    socket.on('renegotiate-answer', onRenegotiateAnswer);
+    socket.on('peer-reconnected', onPeerReconnected);
     socket.on('ice-candidate', onIceCandidate);
     socket.on('call-ended', onCallEnded);
     socket.on('call-rejected', onCallRejected);
@@ -503,6 +791,9 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       socket.off('connect', onConnect);
       socket.off('incoming-call', onIncomingCall);
       socket.off('call-answered', onCallAnswered);
+      socket.off('renegotiate-offer', onRenegotiateOffer);
+      socket.off('renegotiate-answer', onRenegotiateAnswer);
+      socket.off('peer-reconnected', onPeerReconnected);
       socket.off('ice-candidate', onIceCandidate);
       socket.off('call-ended', onCallEnded);
       socket.off('call-rejected', onCallRejected);
@@ -512,36 +803,60 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
   // ── Call actions ───────────────────────────────────────────────────────
   const initiateCall = useCallback(
     async (user: RemoteUser, type: CallType) => {
+      if (r.current.callState !== 'idle') {
+        console.warn('[initiateCall] Already in a call, ignoring.');
+        return;
+      }
       console.log('[initiateCall] user:', user, 'type:', type);
       r.current.remoteSocketId = user.socketId;
+      r.current.remoteUsername = user.username;
+      r.current.isPolite = false;
       syncCallType(type);
       setRemoteUser(user);
       syncCallState('calling');
       startRingtone('outgoing');
 
-      const stream = await getMedia(type);
+      // Always await ICE config before creating RTCPeerConnection so TURN credentials are ready
+      const [stream, iceConfig] = await Promise.all([
+        getMedia(type),
+        ensureIceConfig(),
+      ]);
+
       if (!stream) {
         console.error('[initiateCall] failed to get local stream');
         reset();
         return;
       }
+      if ((r.current.callState as CallState) !== 'calling' || !r.current.remoteSocketId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
 
-      console.log('[initiateCall] local stream acquired, setting up peer connection...');
-      const pc = createPC();
+      console.log('[initiateCall] local stream & ICE config acquired, setting up peer connection...');
+      const pc = createPC(iceConfig);
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-      console.log('[initiateCall] creating offer...');
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      
-      console.log('[initiateCall] sending offer to server for socketId:', user.socketId);
-      socket.emit('call-user', {
-        to: user.socketId,
-        offer: pc.localDescription,
-        callType: type,
-      });
+      try {
+        r.current.makingOffer = true;
+        console.log('[initiateCall] creating offer...');
+        const offer = await pc.createOffer();
+        if (r.current.pc !== pc || (r.current.callState as CallState) !== 'calling') return;
+        await pc.setLocalDescription(offer);
+
+        console.log('[initiateCall] sending offer to server for socketId:', r.current.remoteSocketId);
+        socket.emit('call-user', {
+          to: r.current.remoteSocketId,
+          offer: pc.localDescription,
+          callType: type,
+        });
+      } catch (e) {
+        console.error('[initiateCall] offer creation failed:', e);
+        reset();
+      } finally {
+        r.current.makingOffer = false;
+      }
     },
-    [startRingtone, getMedia, createPC, reset, syncCallState, syncCallType],
+    [startRingtone, getMedia, ensureIceConfig, createPC, reset, syncCallState, syncCallType],
   );
 
   const acceptCall = useCallback(async () => {
@@ -549,12 +864,19 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     stopRingtone();
     const offer = r.current.pendingOffer;
     const type = r.current.callType;
-    if (!offer) {
+    if (!offer || r.current.callState !== 'receiving') {
       console.error('[acceptCall] no pending offer found!');
       return;
     }
 
-    const stream = await getMedia(type);
+    r.current.isPolite = true;
+
+    // Always await ICE config before creating RTCPeerConnection so TURN credentials are ready
+    const [stream, iceConfig] = await Promise.all([
+      getMedia(type),
+      ensureIceConfig(),
+    ]);
+
     if (!stream) {
       console.error('[acceptCall] failed to get local stream');
       if (r.current.remoteSocketId)
@@ -562,27 +884,37 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
       reset();
       return;
     }
+    if (r.current.callState !== 'receiving' || !r.current.remoteSocketId) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
 
-    console.log('[acceptCall] local stream acquired, setting up peer connection...');
-    const pc = createPC();
+    console.log('[acceptCall] local stream & ICE config acquired, setting up peer connection...');
+    const pc = createPC(iceConfig);
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-    await pc.setRemoteDescription(new RTCSessionDescription(offer));
-    r.current.remoteDescSet = true;
-    await flushQueue(pc);
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      r.current.remoteDescSet = true;
+      await flushQueue(pc);
 
-    console.log('[acceptCall] creating answer...');
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
+      console.log('[acceptCall] creating answer...');
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
 
-    console.log('[acceptCall] sending answer to server for socketId:', r.current.remoteSocketId);
-    socket.emit('answer-call', {
-      to: r.current.remoteSocketId,
-      answer: pc.localDescription,
-    });
-    syncCallState('active');
-    startConnectionTimeout();
-  }, [stopRingtone, getMedia, createPC, flushQueue, reset, syncCallState, startConnectionTimeout]);
+      if (!r.current.remoteSocketId) return;
+      console.log('[acceptCall] sending answer to server for socketId:', r.current.remoteSocketId);
+      socket.emit('answer-call', {
+        to: r.current.remoteSocketId,
+        answer: pc.localDescription,
+      });
+      syncCallState('active');
+      startConnectionTimeout();
+    } catch (e) {
+      console.error('[acceptCall] answer creation failed:', e);
+      reset();
+    }
+  }, [stopRingtone, getMedia, ensureIceConfig, createPC, flushQueue, reset, syncCallState, startConnectionTimeout]);
 
   const rejectCall = useCallback(() => {
     if (r.current.remoteSocketId)
