@@ -2,11 +2,14 @@ import crypto from "crypto";
 import { Router, type IRouter } from "express";
 import healthRouter from "./health.js";
 import usersRouter from "./users.js";
+import traceRouter from "./trace.js";
+import { logServerTrace } from "../trace.js";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
 router.use("/users", usersRouter);
+router.use(traceRouter);
 
 const DEFAULT_STUN_SERVERS = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -25,6 +28,7 @@ router.get("/ice-servers", async (_req, res) => {
     try {
       const parsed = JSON.parse(rawIceJson);
       console.log("[ICE] Using ICE_SERVERS_JSON from environment variables.");
+      logServerTrace("ice_config_served", { provider: "custom-json" });
       return res.json({
         provider: "custom-json",
         ttlSeconds: 3600,
@@ -50,6 +54,7 @@ router.get("/ice-servers", async (_req, res) => {
     const username = `${expiry}:${crypto.randomBytes(8).toString("hex")}`;
     const credential = crypto.createHmac("sha1", coturnSecret).update(username).digest("base64");
     console.log("[ICE] Issued ephemeral CoTURN HMAC credentials for:", coturnUrls);
+    logServerTrace("ice_config_served", { provider: "coturn-hmac", urls: coturnUrls, ttlSeconds });
     return res.json({
       provider: "coturn-hmac",
       ttlSeconds,
@@ -76,6 +81,7 @@ router.get("/ice-servers", async (_req, res) => {
 
   if (turnUrls.length > 0 && turnUsername && turnCredential) {
     console.log("[ICE] Using custom direct TURN server:", turnUrls);
+    logServerTrace("ice_config_served", { provider: "custom-turn", urls: turnUrls });
     return res.json({
       provider: "custom-turn",
       ttlSeconds: 3600,
@@ -120,6 +126,7 @@ router.get("/ice-servers", async (_req, res) => {
       const data = (await response.json()) as any;
       if (data && data.s === "ok" && data.v && data.v.iceServers) {
         console.log("[Xirsys] Successfully fetched dynamic TURN credentials.");
+        logServerTrace("ice_config_served", { provider: "xirsys" });
         const rawServers = data.v.iceServers;
         const xirsysServers = Array.isArray(rawServers) ? rawServers : [rawServers];
         const ttlSeconds = 3000;
@@ -160,6 +167,7 @@ router.get("/ice-servers", async (_req, res) => {
         const meteredIce = await response.json();
         if (Array.isArray(meteredIce) && meteredIce.length > 0) {
           console.log("[Metered] Successfully fetched dynamic TURN credentials.");
+          logServerTrace("ice_config_served", { provider: "metered" });
           const ttlSeconds = 3000;
           return res.json({
             provider: "metered",
@@ -179,6 +187,12 @@ router.get("/ice-servers", async (_req, res) => {
 
   // 6. Clean STUN-only fallback (no broken demo credentials)
   console.log("[ICE] Returning high-reliability STUN servers (no active TURN relay configured).");
+  logServerTrace("ice_config_served", {
+    provider: "stun-only",
+    coturnConfigured: Boolean(coturnUrls.length > 0 && coturnSecret),
+    xirsysConfigured: Boolean(ident && secret),
+    xirsysError,
+  });
   res.json({
     provider: "stun-only",
     ttlSeconds: 60,
