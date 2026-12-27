@@ -1,5 +1,6 @@
 import { Server as HttpServer } from "http";
 import { Server as SocketIOServer, Socket } from "socket.io";
+import { logServerTrace, summarizeSdp } from "./trace.js";
 
 interface OnlineUser {
   username: string;
@@ -229,6 +230,13 @@ export function setupSignaling(httpServer: HttpServer): SocketIOServer {
 
       const callType = p?.callType === "audio" ? "audio" : "video";
       console.log(`[WS Server] call-user: forwarding incoming-call from ${caller.username} (${socket.id}) to target socket: ${p.to}`);
+      logServerTrace("ws_call_user", {
+        fromSocket: socket.id,
+        fromUser: caller.username,
+        toSocket: p.to as string,
+        callType,
+        offer: summarizeSdp(p.offer),
+      });
       io.to(p.to as string).emit("incoming-call", {
         from: socket.id,
         fromUsername: caller.username,
@@ -257,6 +265,11 @@ export function setupSignaling(httpServer: HttpServer): SocketIOServer {
       }
 
       console.log(`[WS Server] answer-call: forwarding call-answered to target socket: ${p.to}`);
+      logServerTrace("ws_answer_call", {
+        fromSocket: socket.id,
+        toSocket: p.to as string,
+        answer: summarizeSdp(p.answer),
+      });
       io.to(p.to as string).emit("call-answered", { answer: p.answer });
     });
 
@@ -271,6 +284,11 @@ export function setupSignaling(httpServer: HttpServer): SocketIOServer {
         return;
       }
       console.log(`[WS Server] renegotiate-offer: ${socket.id} -> ${p.to}`);
+      logServerTrace("ws_renegotiate_offer", {
+        fromSocket: socket.id,
+        toSocket: p.to as string,
+        offer: summarizeSdp(p.offer),
+      });
       io.to(p.to as string).emit("renegotiate-offer", {
         from: socket.id,
         offer: p.offer,
@@ -287,6 +305,11 @@ export function setupSignaling(httpServer: HttpServer): SocketIOServer {
         return;
       }
       console.log(`[WS Server] renegotiate-answer: ${socket.id} -> ${p.to}`);
+      logServerTrace("ws_renegotiate_answer", {
+        fromSocket: socket.id,
+        toSocket: p.to as string,
+        answer: summarizeSdp(p.answer),
+      });
       io.to(p.to as string).emit("renegotiate-answer", {
         from: socket.id,
         answer: p.answer,
