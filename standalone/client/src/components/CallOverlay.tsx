@@ -117,12 +117,16 @@ function AudioBox({ stream }: { stream: MediaStream | null }) {
       setBlocked(false);
       return;
     }
+    el.muted = false;
+    el.volume = 1;
     el.srcObject = stream;
     traceEvent('audiobox_attach', {
       tracks: stream.getTracks().map(summarizeTrack),
     });
 
     const tryPlay = (reason: string) => {
+      el.muted = false;
+      el.volume = 1;
       el.play()
         .then(() => {
           setBlocked(false);
@@ -141,17 +145,42 @@ function AudioBox({ stream }: { stream: MediaStream | null }) {
         });
     };
 
+    const onTrackUnmute = () => {
+      if (el.paused) tryPlay('track_unmute');
+    };
+    const attachTrackListeners = (tracks: MediaStreamTrack[]) => {
+      tracks.forEach((t) => t.addEventListener('unmute', onTrackUnmute));
+    };
+    const onAdd = (ev: MediaStreamTrackEvent) => {
+      ev.track.addEventListener('unmute', onTrackUnmute);
+      tryPlay('addtrack');
+    };
+    const onPause = () => {
+      traceEvent('audiobox_pause', { readyState: el.readyState });
+    };
+    const onPlaying = () => {
+      setBlocked(false);
+      traceEvent('audiobox_playing', { readyState: el.readyState });
+    };
+
+    attachTrackListeners(stream.getAudioTracks());
     tryPlay('mount');
-    const onAdd = () => tryPlay('addtrack');
     stream.addEventListener('addtrack', onAdd);
+    el.addEventListener('pause', onPause);
+    el.addEventListener('playing', onPlaying);
     return () => {
+      stream.getAudioTracks().forEach((t) => t.removeEventListener('unmute', onTrackUnmute));
       stream.removeEventListener('addtrack', onAdd);
+      el.removeEventListener('pause', onPause);
+      el.removeEventListener('playing', onPlaying);
     };
   }, [stream]);
 
   const handleEnableAudio = () => {
     const el = ref.current;
     if (!el) return;
+    el.muted = false;
+    el.volume = 1;
     el.play()
       .then(() => {
         setBlocked(false);
@@ -168,7 +197,7 @@ function AudioBox({ stream }: { stream: MediaStream | null }) {
 
   return (
     <>
-      <audio ref={ref} autoPlay playsInline className="hidden" />
+      <audio ref={ref} autoPlay playsInline aria-hidden="true" />
       {blocked && (
         <button
           onClick={handleEnableAudio}
