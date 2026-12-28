@@ -79,8 +79,6 @@ const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   noiseSuppression: true,
   autoGainControl: true,
   channelCount: 1,
-  sampleRate: 48000,
-  sampleSize: 16,
 };
 
 const VIDEO_CONSTRAINTS: MediaTrackConstraints = {
@@ -128,6 +126,7 @@ function sanitizeRtcConfig(raw: unknown): RTCConfiguration {
 
 // ── Ringtone via Web Audio API ─────────────────────────────────────────────
 function playBeep(ctx: AudioContext, freq: number, dur: number, vol = 0.15) {
+  if (ctx.state === 'closed') return;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.connect(gain);
@@ -304,6 +303,13 @@ export const CallProvider = ({ children }: { children: ReactNode }) => {
     if (ringtoneRef.current) {
       clearInterval(ringtoneRef.current);
       ringtoneRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
     }
   }, []);
 
